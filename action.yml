@@ -8,10 +8,6 @@ inputs:
   client-secret:
     description: 'Client secret for client-id.'
     required: true
-  application-external-id:
-    description: 'Hubble product id of the application.'
-    required: false
-    default: '1664'
   app-name:
     description: 'Service name (e.g. webapp-api). Becomes part of the per-service label.'
     required: true
@@ -179,7 +175,6 @@ runs:
       env:
         CLIENT_ID: ${{ inputs.client-id }}
         CLIENT_SECRET: ${{ inputs.client-secret }}
-        APPLICATION_EXTERNAL_ID: ${{ inputs.application-external-id }}
         API_URL: ${{ inputs.api-url }}
         TOKEN_URL: ${{ inputs.token-url }}
         APP_NAME: ${{ inputs.app-name }}
@@ -208,7 +203,6 @@ runs:
         # isExcludedFromMetrics is only sent when true: an explicit false overrides exclude labels.
         payload=$(jq -nc \
           --arg summary "${summary}" \
-          --argjson app_id "${APPLICATION_EXTERNAL_ID}" \
           --arg description "${description}" \
           --arg deploy_end "${DEPLOY_END_ISO}" \
           --arg build_info "${build_info}" \
@@ -219,7 +213,7 @@ runs:
           --arg excl "${EXCLUDE}" \
           '{
             summary: $summary,
-            applicationExternalId: $app_id,
+            applicationExternalId: 1664,
             description: $description,
             deploymentDateTime: $deploy_end,
             deploymentDurationMinutes: $deploy_time,

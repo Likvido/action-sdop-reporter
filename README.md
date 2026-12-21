@@ -22,7 +22,6 @@ Up to v1 this action reported to the SDOP project in Visma's Jira. Visma's Jira 
 
 - `client-id`: Visma Connect client id of the Developer Portal application with the `VismaHubbleTrackingApi` integration (scopes `deploymentsWrite` and `deploymentsRead`). (**Required**)
 - `client-secret`: Client secret for `client-id`. (**Required**)
-- `application-external-id`: Hubble product id. Defaults to `1664` (Likvido). (**Optional**)
 - `app-name`: Service name, e.g. `webapp-api`. Becomes part of the per-service label. (**Required**)
 - `repo-name`: The GitHub repository in `owner/name` form, typically `${{ github.repository }}`. Used to namespace the per-service label. (**Required**)
 - `deployment-start`: ISO 8601 UTC timestamp captured immediately before the production deploy step. (**Required**)
@@ -56,7 +55,7 @@ This action is intended to be invoked by `likvido/action-deployment-pipeline` on
 
 - name: Report to Visma ENGP
   if: always()
-  uses: likvido/action-sdop-reporter@v2
+  uses: likvido/action-sdop-reporter@v2.0
   with:
     client-id: ${{ vars.HUBBLE_CLIENT_ID }}
     client-secret: ${{ secrets.HUBBLE_CLIENT_SECRET }}
@@ -84,6 +83,6 @@ Either create the new release + new version tag directly in the GitHub UI, or cr
 ### Example
 
 ```
-git tag -a -m "Report to the Hubble Tracking API" v2
+git tag -a -m "Report to the Hubble Tracking API" v2.0
 git push --follow-tags
 ```
