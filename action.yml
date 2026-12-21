@@ -1,12 +1,19 @@
-name: 'SDOP/ENGP reporter'
-description: 'Reports a production deployment to Visma''s ENGP/SDOP Jira gateway (DORA metrics)'
+name: 'ENGP reporter'
+description: 'Reports a production deployment to the Visma Hubble Tracking API (Engineering Performance v2, DORA metrics)'
 
 inputs:
-  jira-token:
-    description: 'Bearer token for the Visma Jira gateway. Generated in Hubble.'
+  client-id:
+    description: 'Visma Connect client id of the Developer Portal application with the VismaHubbleTrackingApi integration.'
     required: true
+  client-secret:
+    description: 'Client secret for client-id.'
+    required: true
+  application-external-id:
+    description: 'Hubble product id of the application.'
+    required: false
+    default: '1664'
   app-name:
-    description: 'Service name (e.g. webapp-api). Becomes part of the per-service Jira label.'
+    description: 'Service name (e.g. webapp-api). Becomes part of the per-service label.'
     required: true
   repo-name:
     description: 'The GitHub repository in owner/name form (typically the github.repository context value). Used to namespace the per-service label.'
@@ -18,26 +25,30 @@ inputs:
     description: 'Outcome of the production deploy step: success, failure, cancelled, or skipped.'
     required: true
   exclude-from-metrics:
-    description: 'If true, the ENGPexclude label is added so Visma ignores the ticket. Default true; flip to false after Visma has reviewed the onboarding.'
+    description: 'If true, the deployment is created with isExcludedFromMetrics so it does not count in the metrics. Use for test deployments.'
     required: false
-    default: 'true'
+    default: 'false'
   dry-run:
-    description: 'If true, log the payload but do not call the Jira gateway.'
+    description: 'If true, log the payload but do not call the Hubble API.'
     required: false
     default: 'false'
   github-token:
     description: 'Token used to query the GitHub API for the previous successful run. Defaults to the workflow token.'
     required: false
     default: ${{ github.token }}
-  jira-host:
-    description: 'Visma Jira gateway host. Override only for testing.'
+  api-url:
+    description: 'Hubble Tracking API base URL. Override only for testing.'
     required: false
-    default: 'https://prod.integration-hub.visma.com'
+    default: 'https://k8s.hubble.visma.com/tracking-system/api'
+  token-url:
+    description: 'Visma Connect token endpoint. Override only for testing.'
+    required: false
+    default: 'https://connect.visma.com/connect/token'
 
 outputs:
-  issue-key:
-    description: 'The key of the created Jira issue (empty on dry-run).'
-    value: ${{ steps.create_issue.outputs.issue_key }}
+  deployment-key:
+    description: 'The key of the created Hubble deployment, e.g. DPL_42 (empty on dry-run).'
+    value: ${{ steps.create_deployment.outputs.deployment_key }}
   from-sha:
     description: 'The SHA used as the start of the lead-time range.'
     value: ${{ steps.find_from_sha.outputs.from_sha }}
@@ -134,12 +145,13 @@ runs:
         # Bare #N is treated as a ref in the *current* repo, because GitHub-generated merge
         # commit messages ("Merge pull request #N from ...") use the local PR number.
         # GitHub redirects /issues/N <-> /pull/N, so /issues works for both.
-        commitlog=$(git log --first-parent --pretty=format:'- %h %s (%an)' ${range} 2>/dev/null || echo '- (no commits in range)')
+        commitlog=$(git log --first-parent --pretty=format:'- %h %s (%an)' ${range} 2>/dev/null || true)
+        if [[ -z "$commitlog" ]]; then commitlog='- (no commits in range)'; fi
         commitlog=$(printf '%s\n' "$commitlog" \
           | sed -E 's@Likvido/Likvido\.App#([0-9]+)@https://github.com/Likvido/Likvido.App/issues/\1@g' \
           | sed -E "s@(^|[^A-Za-z0-9_])#([0-9]+)@\1https://github.com/${REPO_NAME}/issues/\2@g")
 
-        # On non-success outcomes, zero the metric fields per plan.
+        # On non-success outcomes, zero the metric fields.
         if [[ "${DEPLOY_STATUS}" != "success" ]]; then
           deployment_time_minutes=0
           total_lead_minutes=0
@@ -161,12 +173,15 @@ runs:
           echo "${delim}"
         } >> "$GITHUB_OUTPUT"
 
-    - name: Create Jira issue
-      id: create_issue
+    - name: Report deployment to Hubble
+      id: create_deployment
       shell: bash
       env:
-        JIRA_TOKEN: ${{ inputs.jira-token }}
-        JIRA_HOST: ${{ inputs.jira-host }}
+        CLIENT_ID: ${{ inputs.client-id }}
+        CLIENT_SECRET: ${{ inputs.client-secret }}
+        APPLICATION_EXTERNAL_ID: ${{ inputs.application-external-id }}
+        API_URL: ${{ inputs.api-url }}
+        TOKEN_URL: ${{ inputs.token-url }}
         APP_NAME: ${{ inputs.app-name }}
         REPO_NAME: ${{ inputs.repo-name }}
         DEPLOY_STATUS: ${{ inputs.deployment-status }}
@@ -183,7 +198,6 @@ runs:
         repo_short=$(printf '%s' "${REPO_NAME}" | awk -F/ '{print $2}' | tr '[:upper:]' '[:lower:]' | tr '.' '-')
         service_label="sub-${repo_short}-${APP_NAME}"
 
-        # Short SHA for the summary.
         short_sha=$(git rev-parse --short HEAD)
         summary="${APP_NAME} release ${short_sha}"
         description=$(printf 'Changelog:\n%s' "${COMMITLOG}")
@@ -191,56 +205,75 @@ runs:
         # Build info: link back to the GitHub Actions workflow run.
         build_info="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
 
-        labels_json=$(jq -nc --arg svc "${service_label}" --arg excl "${EXCLUDE}" '
-          if $excl == "true" then [$svc, "ENGPexclude"] else [$svc] end
-        ')
-
+        # isExcludedFromMetrics is only sent when true: an explicit false overrides exclude labels.
         payload=$(jq -nc \
           --arg summary "${summary}" \
+          --argjson app_id "${APPLICATION_EXTERNAL_ID}" \
           --arg description "${description}" \
           --arg deploy_end "${DEPLOY_END_ISO}" \
           --arg build_info "${build_info}" \
           --argjson deploy_time "${DEPLOYMENT_TIME_MIN}" \
           --argjson lead_time "${TOTAL_LEAD_MIN}" \
           --argjson changes "${NUMBER_OF_CHANGES}" \
-          --argjson labels "${labels_json}" \
+          --arg label "${service_label}" \
+          --arg excl "${EXCLUDE}" \
           '{
-            fields: {
-              project: { id: "40203" },
-              issuetype: { name: "SDOP Deployment" },
-              components: [ { name: "1664-Likvido" } ],
-              summary: $summary,
-              description: $description,
-              labels: $labels,
-              customfield_16561: $deploy_end,
-              customfield_19460: $build_info,
-              customfield_19761: $deploy_time,
-              customfield_26160: $lead_time,
-              customfield_27260: $changes
-            }
-          }')
+            summary: $summary,
+            applicationExternalId: $app_id,
+            description: $description,
+            deploymentDateTime: $deploy_end,
+            deploymentDurationMinutes: $deploy_time,
+            totalLeadTimeMinutes: $lead_time,
+            numberOfChanges: $changes,
+            buildInfoUrl: $build_info,
+            labels: [ $label ]
+          } + (if $excl == "true" then { isExcludedFromMetrics: true } else {} end)')
 
         echo "Payload:"
         echo "${payload}" | jq .
 
         if [[ "${DRY_RUN}" == "true" ]]; then
-          echo "dry-run: skipping create_issue call"
-          echo "issue_key=" >> "$GITHUB_OUTPUT"
+          echo "dry-run: skipping the token request and the create call"
+          echo "deployment_key=" >> "$GITHUB_OUTPUT"
           exit 0
         fi
 
-        # Capture body + status separately so we can print the error body on non-2xx.
-        # curl --retry handles transient errors (408/429/5xx + connection errors) with
-        # exponential backoff (2, 4, 8, 16, 32s).
-        body_file=$(mktemp)
-        http_code=$(curl -sSL -X POST \
+        # Client credentials against Visma Connect (client_secret_post).
+        token_file=$(mktemp)
+        token_code=$(curl -sS -X POST \
           --retry 5 --retry-delay 2 --retry-max-time 60 \
-          -H "Authorization: Bearer ${JIRA_TOKEN}" \
+          --data-urlencode "grant_type=client_credentials" \
+          --data-urlencode "client_id=${CLIENT_ID}" \
+          --data-urlencode "client_secret=${CLIENT_SECRET}" \
+          --data-urlencode "scope=VismaHubbleTrackingApi:deploymentsWrite VismaHubbleTrackingApi:deploymentsRead" \
+          -o "${token_file}" \
+          -w '%{http_code}' \
+          "${TOKEN_URL}")
+
+        if [[ "${token_code}" != 2* ]]; then
+          echo "Token request failed with HTTP ${token_code}:" >&2
+          jq -c '{error, error_description}' < "${token_file}" >&2 || true
+          exit 1
+        fi
+
+        access_token=$(jq -r '.access_token // empty' < "${token_file}")
+        rm -f "${token_file}"
+        if [[ -z "${access_token}" ]]; then
+          echo "Token response had no access_token" >&2
+          exit 1
+        fi
+        echo "::add-mask::${access_token}"
+
+        # POST /deployments is not idempotent, so it is not retried: a retry after a timeout could
+        # create a second deployment.
+        body_file=$(mktemp)
+        http_code=$(curl -sS -X POST \
+          -H "Authorization: Bearer ${access_token}" \
           -H "Content-Type: application/json" \
           --data "${payload}" \
           -o "${body_file}" \
           -w '%{http_code}' \
-          "${JIRA_HOST}/jira_gateway/create_issue")
+          "${API_URL}/deployments")
 
         echo "HTTP status: ${http_code}"
         echo "Response body:"
@@ -248,56 +281,44 @@ runs:
         echo
 
         if [[ "${http_code}" != 2* ]]; then
-          echo "create_issue failed with HTTP ${http_code}" >&2
+          echo "Creating the deployment failed with HTTP ${http_code}" >&2
           exit 1
         fi
 
-        issue_key=$(jq -r '.key // empty' < "${body_file}")
-        if [[ -z "${issue_key}" ]]; then
-          echo "create_issue returned 2xx but no .key in response" >&2
+        deployment_key=$(jq -r '.externalId // empty' < "${body_file}")
+        if [[ -z "${deployment_key}" ]]; then
+          echo "Create returned 2xx but no externalId in the response" >&2
           exit 1
         fi
 
-        echo "Created Jira issue: ${issue_key}"
-        echo "issue_key=${issue_key}" >> "$GITHUB_OUTPUT"
-
-    - name: Transition Jira issue
-      if: steps.create_issue.outputs.issue_key != ''
-      shell: bash
-      env:
-        JIRA_TOKEN: ${{ inputs.jira-token }}
-        JIRA_HOST: ${{ inputs.jira-host }}
-        DEPLOY_STATUS: ${{ inputs.deployment-status }}
-        ISSUE_KEY: ${{ steps.create_issue.outputs.issue_key }}
-      run: |
-        set -euo pipefail
+        echo "Created Hubble deployment: ${deployment_key}"
+        echo "deployment_key=${deployment_key}" >> "$GITHUB_OUTPUT"
 
         if [[ "${DEPLOY_STATUS}" == "success" ]]; then
-          transition_id="21"  # Released
+          status=2  # Released
         else
-          transition_id="31"  # Failed
+          status=3  # Failed
         fi
 
-        body=$(jq -nc --arg id "${transition_id}" '{ transition: { id: $id } }')
-
-        body_file=$(mktemp)
-        http_code=$(curl -sSL -X POST \
+        # Setting a status is idempotent (re-sending the current status changes nothing), so retry.
+        status_file=$(mktemp)
+        status_code=$(curl -sS -X PATCH \
           --retry 5 --retry-delay 2 --retry-max-time 60 \
-          -H "Authorization: Bearer ${JIRA_TOKEN}" \
+          -H "Authorization: Bearer ${access_token}" \
           -H "Content-Type: application/json" \
-          --data "${body}" \
-          -o "${body_file}" \
+          --data "$(jq -nc --argjson status "${status}" '{ status: $status }')" \
+          -o "${status_file}" \
           -w '%{http_code}' \
-          "${JIRA_HOST}/jira_gateway/do_transition?issueIdOrKey=${ISSUE_KEY}")
+          "${API_URL}/deployments/${deployment_key}/status")
 
-        echo "HTTP status: ${http_code}"
+        echo "Status call HTTP status: ${status_code}"
         echo "Response body:"
-        cat "${body_file}"
+        cat "${status_file}"
         echo
 
-        if [[ "${http_code}" != 2* ]]; then
-          echo "do_transition failed with HTTP ${http_code}" >&2
+        if [[ "${status_code}" != 2* ]]; then
+          echo "Setting the status of ${deployment_key} failed with HTTP ${status_code}" >&2
           exit 1
         fi
 
-        echo "Transitioned ${ISSUE_KEY} via transition id ${transition_id}"
+        echo "Set ${deployment_key} to status ${status}"
